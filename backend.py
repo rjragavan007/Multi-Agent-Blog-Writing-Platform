@@ -1,5 +1,5 @@
 from __future__ import annotations
-
+import uuid
 import operator
 import os
 import re
@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import TypedDict, List, Optional, Literal, Annotated
 from utils.prompt import *
 from utils.models import *
+from utils.llm_routing import invoke_routed
 from pydantic import BaseModel, Field
 
 from langgraph.graph import StateGraph, START, END
@@ -25,21 +26,22 @@ from psycopg.rows import dict_row
 from langgraph.checkpoint.postgres import PostgresSaver
 from dotenv import load_dotenv
 
+import requests
+import trafilatura
+
+
+_PAGE_CACHE: dict[str, str] = {}
+MAX_PAGE_CHARS = 4000  
+
 load_dotenv()
 
 def get_database_url():
     database_url = os.getenv("DATABASE_URL")
 
     if not database_url:
-        raise ValueError(
-            "DATABASE_URL is missing. Please add your Render PostgreSQL External Database URL to .env")
-
-    if "sslmode=" not in database_url:
-        separator = "&" if "?" in database_url else "?"
-        database_url = f"{database_url}{separator}sslmode=require"
+        raise ValueError("DATABASE_URL is missing. Please add your Render PostgreSQL Database URL to .env")
 
     return database_url
-
 
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 if not GROQ_API_KEY:
@@ -75,7 +77,7 @@ def route_next(state: State) -> str:
 # -----------------------------
 # 4) Research (Tavily) 
 # -----------------------------
-def _tavily_search(query: str, max_results: int = 1) -> List[dict]:
+def _tavily_search(query: str, max_results: int = 4) -> List[dict]:
     tool = TavilySearchResults(max_results=max_results)
     results = tool.invoke({"query": query})
 
@@ -96,41 +98,53 @@ def _tavily_search(query: str, max_results: int = 1) -> List[dict]:
 
 def research_node(state: State) -> dict:
     queries = (state.get("queries", []) or [])[:10]
-    max_results = 1  # raise to 5 after testing
+    max_results = 4   # fetch 4 per query
+    top_k = 2         # keep the best 2 results per query
 
     raw_results: List[dict] = []
     for q in queries:
         try:
-            raw_results.extend(_tavily_search(q, max_results=max_results))
+            results = _tavily_search(q, max_results=max_results)
         except Exception as e:
             print(f"Search failed for '{q}': {e}")
+            continue
+
+        results = [r for r in results if r["url"]]# drop empty URLs first
+        # Among the max_results=4, we keep the best 2 urls based on relevancy for each query.
+        # Sorting later in worker node can lead to no url related to specific section
+        results.sort(key=lambda r: r["score"], reverse=True)  # best first
+        raw_results.extend(results[:top_k])
 
     dedup: dict[str, EvidenceItem] = {}
     for result in raw_results:
         url = result["url"]
-        if not url:
-            continue
         if url not in dedup or result["score"] > dedup[url].score:
             dedup[url] = EvidenceItem(**result)
 
-    return {"evidence": list(dedup.values())}
+    items = sorted(dedup.values(), key=lambda e: e.score, reverse=True)
+    for i, e in enumerate(items, 1):
+        # Maintain the task id so that it helps to reference and avoid repeated url mentions in .md file
+        e.id = i
 
+    return {"evidence": items}
+
+    return {"evidence": list(dedup.values())}
 # -----------------------------
 # 5) Orchestrator (Plan)
 # -----------------------------
 def orchestrator_node(state: State) -> dict:
-    planner = llm.with_structured_output(Plan)
+    llm = ChatGroq(model="openai/gpt-oss-20b",api_key=GROQ_API_KEY,max_tokens=4000)
+    planner = llm.with_structured_output(Plan,method="json_schema",)
 
     evidence = state.get("evidence", []) or []
+
     mode = state.get("mode", "closed_book")
 
-    # best 10 by score, then compact one-line-per-item format
-    top = sorted(evidence, key=lambda e: e.score, reverse=True)[:10]
     lines = []
-    for e in top:
-        # Snippet's size is reduced to 200 as orchestrator node only performs the planning
+    for e in evidence:
+        # Snippet's size is reduced to 200 as orchestrator node only performs the planning and assign tasks for each section
         snippet = (e.snippet or "")[:200].replace("\n", " ")
-        lines.append(f"{e.title} | {e.url} | {snippet}")
+        lines.append(f"{e.title} | {e.id} | {snippet}")
     evidence_text = "\n".join(lines) or "(none)"
 
     plan = planner.invoke(
@@ -169,73 +183,167 @@ def fanout(state: State):
 # -----------------------------
 # 7) Worker (write one section)
 # -----------------------------
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+    ),
+    "Accept-Language": "en-US,en;q=0.9",
+}
+
+def scrape_url(url: str) -> str:
+    """Return the page's main content as markdown, or "" if anything fails."""
+    if url in _PAGE_CACHE:
+        return _PAGE_CACHE[url]
+
+    text = ""
+    try:
+        resp = requests.get(url, headers=HEADERS, timeout=8)
+        resp.raise_for_status()
+        text = trafilatura.extract(
+            resp.text,
+            output_format="markdown",
+            include_tables=True,
+            include_comments=False,
+        ) or ""
+    except Exception as e:
+        print(f"Scrape failed for {url}: {e}")
+
+    # convert "======" decorators to "===" only length of 3
+    text = re.sub(r"([=\-*~])\1{4,}", r"\1\1\1", text)
+    # trailing space removal
+    text = re.sub(r"[ \t]+\n", "\n", text)
+    # 5) runs of blank lines -> one blank line (keep this last)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+
+    if len(text) < 200:# too little to help -> caller uses the snippet
+        text = ""
+    elif len(text) > MAX_PAGE_CHARS:
+        text = text[:MAX_PAGE_CHARS]
+
+    if text:
+        _PAGE_CACHE[url]=text
+    return text
+
 def worker_node(payload: dict) -> dict:
     task = Task(**payload["task"])
+    # print("TASK:\n",task)
+
     plan = Plan(**payload["plan"])
+    # print("Plan:\n",plan)
 
     evidence = [EvidenceItem(**e) for e in payload.get("evidence", [])]
+    # print("Evidence:\n",evidence)
     topic = payload["topic"]
     mode = payload.get("mode", "closed_book")
-
+ 
     bullets_text = "\n- " + "\n- ".join(task.bullets)
 
-    wanted = {u.rstrip("/") for u in task.evidence_urls}
-    picked = [e for e in evidence if e.url.rstrip("/") in wanted]
-    # [] is considerd as Falsy value
+    print(len(evidence), [e.id for e in evidence], task.evidence_ids,
+      task.requires_research, task.requires_citations)
+    
+    # only this task's URLs, and only ones that really exist in evidence
+    wanted = set(task.evidence_ids)
+
+
+    picked = [e for e in evidence if e.id in wanted]
+    # print("\n\n\npicked:\n\n\n",picked)
+    # research sections must not write from memory: fall back to the best 2 by score
     if not picked and (task.requires_research or task.requires_citations):
         picked = sorted(evidence, key=lambda e: e.score, reverse=True)[:2]
 
-    evidence_text = "\n\n".join(f"{e.title} | {e.url} | {e.snippet or ''}" for e in picked) or "(none)"
+    parts = []
+    for e in picked:
+        content = scrape_url(e.url) or e.snippet or ""
+        parts.append(f"[{e.id}] {e.title}\n{content}")
+    # print("\n\n\nparts:\n\n\n",parts)
 
-    section_md = llm.invoke(
-        [
-            SystemMessage(content=WORKER_SYSTEM),
-            HumanMessage(
-                content=(
-                    f"Blog title: {plan.blog_title}\n"
-                    f"Audience: {plan.audience}\n"
-                    f"Tone: {plan.tone}\n"
-                    f"Blog kind: {plan.blog_kind}\n"
-                    f"Constraints: {plan.constraints}\n"
-                    f"Topic: {topic}\n"
-                    f"Mode: {mode}\n\n"
-                    f"Section title: {task.title}\n"
-                    f"Goal: {task.goal}\n"
-                    f"Target words: {task.target_words}\n"
-                    f"Tags: {task.tags}\n"
-                    f"requires_research: {task.requires_research}\n"
-                    f"requires_citations: {task.requires_citations}\n"
-                    f"requires_code: {task.requires_code}\n"
-                    f"Bullets:{bullets_text}\n\n"
-                    f"Evidence (ONLY use these URLs when citing):\n{evidence_text}\n"
-                )
-            ),
-        ]
-    ).content.strip()
+    evidence_text = "\n\n---\n\n".join(parts) or "(none)"
+
+    try:
+        section_md = invoke_routed(
+            [
+                SystemMessage(content=WORKER_SYSTEM), 
+                HumanMessage(
+                    content=(
+                        f"Blog title: {plan.blog_title}\n"
+                        f"Audience: {plan.audience}\n"
+                        f"Tone: {plan.tone}\n"
+                        f"Blog kind: {plan.blog_kind}\n"
+                        f"Constraints: {plan.constraints}\n"
+                        f"Topic: {topic}\n"
+                        f"Mode: {mode}\n\n"
+                        f"Section title: {task.title}\n"
+                        f"Goal: {task.goal}\n"
+                        f"Target words: {task.target_words}\n"
+                        f"Tags: {task.tags}\n"
+                        f"requires_research: {task.requires_research}\n"
+                        f"requires_citations: {task.requires_citations}\n"
+                        f"requires_code: {task.requires_code}\n"
+                        f"Bullets:{bullets_text}\n\n"
+                        f"Evidence (cite ONLY with these [id] numbers):\n{evidence_text}\n"                  
+                    ))],
+                requires_code=task.requires_code,
+                spread=task.id,)
+    except Exception as e:
+        print(f"Worker failed for section {task.id}: {e}")
+        section_md = f"## {task.title}\n\n_[This section could not be generated.]_"
 
     return {"sections": [(task.id, section_md)]}
 
 # ============================================================
 # 8) ReducerWithImages (subgraph)
-#    merge_content -> decide_images -> generate_and_place_images
+#    decide_images ->  merge_content ->generate_and_place_images
 # ============================================================
+def _assemble(plan, sections, after=None) -> str:
+    """Join sections in task order. `after` maps task_id -> placeholder to add after that section."""
+    after = after or {}
+    parts = []
+    for task_id, md in sorted(sections, key=lambda x: x[0]):
+        parts.append(md)
+        if task_id in after:
+            parts.append(after[task_id])
+    return f"# {plan.blog_title}\n\n" + "\n\n".join(parts).strip() + "\n"
+
+def _md_filename(title: str) -> str:
+    name = re.sub(r"[^\w\s-]", "", title).strip().lower()
+    name = re.sub(r"[-\s]+", "_", name)
+    return (name[:80] or "blog") + ".md"
+
+_CODE_RE = re.compile(r"```.*?```|`[^`\n]*`", re.DOTALL)
+# removed code blocks temporarily
+
+# for finding [1],[2] => URL references
+_CITE_RE = re.compile(r"\[(\d+)\]")
+
+def add_references(md: str, evidence) -> str:
+    by_id = {e.id: e for e in evidence}
+    # code is replacedd with "" as code like arr[1] may be considered as referencing to URL link [1]
+    text = _CODE_RE.sub("", md) # ignore arr[1] inside code
+    cited = sorted({int(n) for n in _CITE_RE.findall(text)} & by_id.keys())
+    print(cited)
+    if not cited:
+        return md
+    refs = "\n\n".join(f"[{i}] {by_id[i].title} - {by_id[i].url}" for i in cited)
+    return md + f"\n\n## References\n\n{refs}\n"
+
 def merge_content(state: State) -> dict:
-
     plan = state["plan"]
-
-    ordered_sections = [md for _, md in sorted(state["sections"], key=lambda x: x[0])]
-    body = "\n\n".join(ordered_sections).strip()
-    merged_md = f"# {plan.blog_title}\n\n{body}\n"
-    return {"merged_md": merged_md}
+    md = _assemble(plan, state["sections"])
+    md = add_references(md, state.get("evidence", []) or [])
+    Path(_md_filename(plan.blog_title)).write_text(md, encoding="utf-8")
+    return {"final": md}
 
 def decide_images(state: State) -> dict:
-    
     planner = llm.with_structured_output(GlobalImagePlan)
-    merged_md = state["merged_md"]
     plan = state["plan"]
-    
-    # check if plan variable is not None
     assert plan is not None
+
+    # outline only: id | title | goal | bullets (no article text)
+    outline = "\n".join(
+        f"{t.id} | {t.title} | {t.goal} | " + "; ".join(t.bullets)
+        for t in plan.tasks
+    )
 
     image_plan = planner.invoke(
         [
@@ -244,29 +352,38 @@ def decide_images(state: State) -> dict:
                 content=(
                     f"Blog kind: {plan.blog_kind}\n"
                     f"Topic: {state['topic']}\n\n"
-                    "Insert placeholders + propose image prompts.\n\n"
-                    f"{merged_md}"
-                )
-            ),
-        ]
-    )
+                    f"Outline:\n{outline}"
+                )),])
 
-    return {
-        "md_with_placeholders": image_plan.md_with_placeholders,
-        "image_specs": [img.model_dump() for img in image_plan.images],}
+    # keep max 2 specs, only for sections that exist, one per section,
+    # and number the placeholders ourselves so they are always unique
+    section_ids = {task_id for task_id, _ in state["sections"]}
+    specs, used = [], set()
+    for img in image_plan.images:
+        if len(specs) == 2:
+            break
+        if img.after_task_id in section_ids and img.after_task_id not in used:
+            # Manually changing image place holder to avoid replacing issues later.
+            spec = img.model_dump()
+            spec["placeholder"] = f"[[IMAGE_{len(specs) + 1}]]"
+            specs.append(spec)
+            used.add(img.after_task_id)
+
+    after = {s["after_task_id"]: s["placeholder"] for s in specs}
+    merged_md_with_placeholders = _assemble(plan, state["sections"], after)
+
+    return {"image_specs": specs, "merged_md": merged_md_with_placeholders}
 
 def _gemini_generate_image_bytes(prompt: str) -> bytes:
     """
     Returns raw image bytes generated by Gemini.
-    Requires: pip install google-genai
-    Env var: GEMINI_API_KEY
     """
     from google import genai
     from google.genai import types
 
     api_key = os.environ.get("GEMINI_API_KEY")
     if not api_key:
-        raise RuntimeError("GEMINI_API_KEY is not set.")
+        raise RuntimeError("GOOGLE_API_KEY is not set.")
 
     client = genai.Client(api_key=api_key)
 
@@ -278,7 +395,11 @@ def _gemini_generate_image_bytes(prompt: str) -> bytes:
             safety_settings=[
                 types.SafetySetting(
                     category="HARM_CATEGORY_DANGEROUS_CONTENT",
-                    threshold="BLOCK_ONLY_HIGH",)],),)
+                    threshold="BLOCK_ONLY_HIGH",
+                )
+            ],
+        ),
+    )
 
     # Depending on SDK version, parts may hang off resp.candidates[0].content.parts
     parts = getattr(resp, "parts", None)
@@ -287,39 +408,30 @@ def _gemini_generate_image_bytes(prompt: str) -> bytes:
             parts = resp.candidates[0].content.parts
         except Exception:
             parts = None
-    print(parts,end="\n\n")
+
     if not parts:
         raise RuntimeError("No image content returned (safety/quota/SDK change).")
 
     for part in parts:
         inline = getattr(part, "inline_data", None)
         if inline and getattr(inline, "data", None):
-            print(inline,end="\n\n")
             return inline.data
 
     raise RuntimeError("No inline image bytes found in response.")
 
-
 def generate_and_place_images(state: State) -> dict:
-
     plan = state["plan"]
     assert plan is not None
 
-    md = state.get("md_with_placeholders") or state["merged_md"]
+    md = state.get("merged_md")
     image_specs = state.get("image_specs", []) or []
-
-    # If no images requested, just write merged markdown
-    if not image_specs:
-        filename = f"{plan.blog_title}.md"
-        Path(filename).write_text(md, encoding="utf-8")
-        return {"final": md}
 
     images_dir = Path("images")
     images_dir.mkdir(exist_ok=True)
 
-    for spec in image_specs:
+    for spec in image_specs:  # an empty list simply skips this loop
         placeholder = spec["placeholder"]
-        filename = spec["filename"]
+        filename = Path(spec["filename"]).name  # no folders from the LLM
         out_path = images_dir / filename
 
         # generate only if needed
@@ -341,18 +453,16 @@ def generate_and_place_images(state: State) -> dict:
         img_md = f"![{spec['alt']}](images/{filename})\n*{spec['caption']}*"
         md = md.replace(placeholder, img_md)
 
-    clean_title = re.sub(r'[^\w\s-]', '', plan.blog_title).strip().lower()
-    filename = re.sub(r'[-\s]+', '_', clean_title) + ".md"
-    Path(filename).write_text(md, encoding="utf-8")
+    Path(_md_filename(plan.blog_title)).write_text(md, encoding="utf-8")
     return {"final": md}
 
 # build reducer subgraph
 reducer_graph = StateGraph(State)
-reducer_graph.add_node("merge_content", merge_content)
+# add nodes
 reducer_graph.add_node("decide_images", decide_images)
 reducer_graph.add_node("generate_and_place_images", generate_and_place_images)
-reducer_graph.add_edge(START, "merge_content")
-reducer_graph.add_edge("merge_content", "decide_images")
+# add edges
+reducer_graph.add_edge(START, "decide_images")
 reducer_graph.add_edge("decide_images", "generate_and_place_images")
 reducer_graph.add_edge("generate_and_place_images", END)
 reducer_subgraph = reducer_graph.compile()
@@ -365,39 +475,39 @@ g.add_node("router", router_node)
 g.add_node("research", research_node)
 g.add_node("orchestrator", orchestrator_node)
 g.add_node("worker", worker_node)
-g.add_node("reducer", reducer_subgraph)
+g.add_node("merge_content",merge_content)
+# g.add_node("reducer", reducer_subgraph)
 
 g.add_edge(START, "router")
 g.add_conditional_edges("router", route_next, {"research": "research", "orchestrator": "orchestrator"})
 g.add_edge("research", "orchestrator")
 g.add_conditional_edges("orchestrator", fanout, ["worker"])
-g.add_edge("worker", "reducer")
-g.add_edge("reducer", END)
+g.add_edge("worker", "merge_content")
+g.add_edge("merge_content",END)
+# g.add_edge("reducer", END)
 
 # =========================
 # PostgreSQL Checkpointer
 # =========================
 DATABASE_URL = get_database_url()
-
 _conn = psycopg.connect(
     DATABASE_URL,
     autocommit=True,
     row_factory=dict_row
 )
-
 checkpointer = PostgresSaver(_conn)
 checkpointer.setup()
 app = g.compile(checkpointer=checkpointer)
-
-config = {
-        "configurable": {
-            "thread_id": "BST"
-        }
-    }
 # -----------------------------
 # 10) Runner
 # -----------------------------
 def run(topic: str, as_of: Optional[str] = None):
+    config = {
+        "configurable": {
+            "thread_id": uuid.uuid4().hex
+        }
+    }
+
     if as_of is None:
         as_of = date.today().isoformat()
 
@@ -413,10 +523,11 @@ def run(topic: str, as_of: Optional[str] = None):
             "recency_days": 7,
             "sections": [],
             "merged_md": "",
-            "md_with_placeholders": "",
             "image_specs": [],
             "final": "",
         }, config=config
     )
     return out
-run("Latest ways for Managing containers using Docker compose")
+
+if __name__ == "__main__":
+    run("How Animations are changing in 2026 due to AI?")
